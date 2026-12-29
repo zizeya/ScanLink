@@ -24,12 +24,16 @@ impl Action {
         }
     }
 }
+enum Request {
+    Scan(Action),
+    Hotkey(usize),
+}
 #[derive(Default)]
 struct Data {
     options: Settings,
-    binding: shell::Hotkey,
+    bindings: [Option<settings::Key>; 2],
     warning: String,
-    actions: VecDeque<Action>,
+    actions: VecDeque<(Action, bool)>,
     image: Option<PathBuf>,
 }
 type Store = Mutex<Data>;
@@ -38,12 +42,21 @@ fn present(w: &WebviewWindow) {
     let _ = w.show();
     let _ = w.set_focus();
 }
-fn dispatch(app: &AppHandle, action: Action) {
+fn dispatch(app: &AppHandle, request: Request) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
     let store = app.state::<Store>();
     let Ok(mut state) = store.lock() else { return };
+    let (action, hotkey) = match request {
+        Request::Scan(action) => (action, false),
+        Request::Hotkey(id) => {
+            let Some(action) = shell::hotkey_action(state.bindings, id) else {
+                return;
+            };
+            (action, true)
+        }
+    };
     if action.index().is_none_or(|i| !state.options.enabled[i]) {
         drop(state);
         present(&win);
@@ -51,7 +64,7 @@ fn dispatch(app: &AppHandle, action: Action) {
     }
     let focus = !matches!(action, Action::Screen);
     if state.actions.len() < 6 {
-        state.actions.push_back(action);
+        state.actions.push_back((action, hotkey));
     }
     drop(state);
     if focus {
@@ -60,25 +73,23 @@ fn dispatch(app: &AppHandle, action: Action) {
     let _ = app.emit("scan-request", ());
 }
 #[tauri::command]
-fn next_action(state: State<Store>) -> Result<Option<String>, String> {
+fn next_action(state: State<Store>) -> Result<Option<(String, bool)>, String> {
     let mut data = state.lock().map_err(|_| "操作队列不可用")?;
-    while let Some(a) = data.actions.pop_front() {
+    while let Some((a, hotkey)) = data.actions.pop_front() {
         if a.index().is_some_and(|i| !data.options.enabled[i]) {
             continue;
         }
-        return Ok(Some(
-            match a {
-                Action::Screen => "screen",
-                Action::Camera => "camera",
-                Action::Image(Some(path)) => {
-                    data.image = Some(path);
-                    "file"
-                }
-                Action::Image(None) => "pick",
-                Action::Show => continue,
+        let mode = match a {
+            Action::Screen => "screen",
+            Action::Camera => "camera",
+            Action::Image(Some(path)) => {
+                data.image = Some(path);
+                "file"
             }
-            .into(),
-        ));
+            Action::Image(None) => "pick",
+            Action::Show => continue,
+        };
+        return Ok(Some((mode.into(), hotkey)));
     }
     Ok(None)
 }
@@ -96,12 +107,13 @@ fn save_settings(
     let mut data = state.lock().map_err(|_| "设置暂不可用")?;
     let hwnd = window.hwnd().map_err(|e| e.to_string())?.0;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let prior = data.options.key()?;
-    data.binding.bind(hwnd, options.key()?)?;
+    let next = options.hotkeys()?;
+    shell::bind(hwnd, data.bindings, next)?;
     if let Err(e) = settings::save(&data.options, &options, &exe) {
-        data.binding.bind(hwnd, prior)?;
+        shell::bind(hwnd, next, data.bindings)?;
         return Err(e);
     }
+    data.bindings = next;
     data.options = options;
     data.warning.clear();
     Ok(())
@@ -219,12 +231,29 @@ pub fn run() {
                 Err(e) => data.warning = e,
             }
             shell::attach(hwnd, app.handle().clone())?;
-            if let Err(e) = data.options.key().and_then(|k| data.binding.bind(hwnd, k)) {
-                data.options.shortcut = false;
-                data.warning = format!("截图快捷键未生效：{e}");
+            // One occupied shortcut should not prevent the other from working.
+            for (i, name) in ["截图", "相机"].iter().enumerate() {
+                let result = data.options.key(i).and_then(|key| {
+                    if let Some(key) = key {
+                        if data.bindings.contains(&Some(key)) {
+                            return Err("与截图扫码快捷键重复".into());
+                        }
+                        shell::register(hwnd, key)?;
+                        data.bindings[i] = Some(key);
+                    }
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    if i == 0 {
+                        data.options.shortcut = false;
+                    } else {
+                        data.options.camera_shortcut = false;
+                    }
+                    data.warning.push_str(&format!("{name}快捷键未生效：{e} "));
+                }
             }
             app.manage(Mutex::new(data));
-            dispatch(app.handle(), action);
+            dispatch(app.handle(), Request::Scan(action));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

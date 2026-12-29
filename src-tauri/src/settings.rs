@@ -15,6 +15,8 @@ pub struct Settings {
     pub entries: [bool; 3],
     pub shortcut: bool,
     pub keys: String,
+    pub camera_shortcut: bool,
+    pub camera_keys: String,
     pub auto_open: bool,
 }
 impl Default for Settings {
@@ -24,20 +26,24 @@ impl Default for Settings {
             menu: false,
             entries: [true; 3],
             shortcut: false,
-            keys: "Ctrl+Shift+S".into(),
+            keys: "Ctrl+Alt+S".into(),
+            camera_shortcut: false,
+            camera_keys: "Ctrl+Alt+C".into(),
             auto_open: false,
         }
     }
 }
+pub type Key = (u32, u32);
 impl Settings {
-    pub fn key(&self) -> Result<Option<(u32, u32)>, String> {
-        if !self.enabled.iter().any(|v| *v) {
-            return Err("请至少保留一种扫码方式".into());
-        }
-        if !self.shortcut || !self.enabled[0] {
+    pub fn key(&self, index: usize) -> Result<Option<Key>, String> {
+        let (active, keys) = [
+            (self.shortcut, &self.keys),
+            (self.camera_shortcut, &self.camera_keys),
+        ][index];
+        if !active || !self.enabled[index] {
             return Ok(None);
         }
-        let mut all = self.keys.split('+').collect::<Vec<_>>();
+        let mut all = keys.split('+').collect::<Vec<_>>();
         let last = all.pop().unwrap_or("");
         let mut mods = 0;
         for s in all {
@@ -61,13 +67,33 @@ impl Settings {
         }
         Ok(Some((mods | MOD_NOREPEAT, key)))
     }
+    pub fn hotkeys(&self) -> Result<[Option<Key>; 2], String> {
+        if !self.enabled.iter().any(|v| *v) {
+            return Err("请至少保留一种扫码方式".into());
+        }
+        let keys = [self.key(0)?, self.key(1)?];
+        if keys[0].is_some() && keys[0] == keys[1] {
+            return Err("截图扫码和相机扫码不能使用同一快捷键".into());
+        }
+        Ok(keys)
+    }
+}
+fn decode(raw: &str) -> serde_json::Result<Settings> {
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    let legacy = value.get("camera_keys").is_none();
+    let mut settings: Settings = serde_json::from_value(value)?;
+    // Only migrate the old default once. Users can still choose Ctrl+Shift+S later.
+    if legacy && settings.keys == "Ctrl+Shift+S" {
+        settings.keys = Settings::default().keys;
+    }
+    Ok(settings)
 }
 pub fn read() -> Result<Settings, String> {
     match RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(ROOT)
         .and_then(|k| k.get_value::<String, _>("Settings"))
     {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("无法解析设置：{e}")),
+        Ok(s) => decode(&s).map_err(|e| format!("无法解析设置：{e}")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(e) => Err(e.to_string()),
     }
@@ -181,20 +207,49 @@ mod tests {
         }
     }
     #[test]
-    fn shortcut() {
+    fn independent_shortcuts() {
+        let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        let screen = Some((mods, b'S' as u32));
+        let camera = Some((mods, b'C' as u32));
+        let mut s = Settings::default();
+        assert_eq!(s.hotkeys().unwrap(), [None, None]);
+        s.camera_shortcut = true;
+        assert_eq!(s.hotkeys().unwrap(), [None, camera]);
+        s.shortcut = true;
+        assert_eq!(s.hotkeys().unwrap(), [screen, camera]);
+        s.enabled[0] = false;
+        assert_eq!(s.hotkeys().unwrap(), [None, camera]);
+        s.enabled = [true, false, true];
+        assert_eq!(s.hotkeys().unwrap(), [screen, None]);
+        s.enabled = [false; 3];
+        assert!(s.hotkeys().is_err());
+    }
+    #[test]
+    fn shortcut_validation() {
         let mut s = Settings {
             shortcut: true,
+            camera_shortcut: true,
             ..Default::default()
         };
-        assert_eq!(
-            s.key().unwrap(),
-            Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 83))
-        );
         for bad in ["Shift+S", "S", "Ctrl+Ctrl+A", "Alt+F12", "Ctrl+", "X+A"] {
-            s.keys = bad.into();
-            assert!(s.key().is_err());
+            s.camera_keys = bad.into();
+            assert!(s.hotkeys().is_err());
         }
-        s.enabled[0] = false;
-        assert!(s.key().unwrap().is_none());
+        s.camera_keys = "Alt+Ctrl+S".into();
+        assert!(s.hotkeys().is_err());
+        s.camera_shortcut = false;
+        assert!(s.hotkeys().is_ok());
+    }
+    #[test]
+    fn upgrade_shortcuts() {
+        let mut s = decode(r#"{"shortcut":true,"keys":"Ctrl+Shift+S"}"#).unwrap();
+        assert_eq!(s.keys, "Ctrl+Alt+S");
+        assert_eq!(s.camera_keys, "Ctrl+Alt+C");
+        assert!(s.shortcut && !s.camera_shortcut);
+        assert_eq!(decode(r#"{"keys":"Alt+7"}"#).unwrap().keys, "Alt+7");
+        s.keys = "Ctrl+Shift+S".into();
+        s.camera_keys = "Ctrl+9".into();
+        s.camera_shortcut = true;
+        assert_eq!(decode(&serde_json::to_string(&s).unwrap()).unwrap(), s);
     }
 }

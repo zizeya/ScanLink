@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useImperativeHandle, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Icon } from "./icons";
 
@@ -8,10 +8,17 @@ export const defaults = {
   menu: false,
   entries: [true, true, true],
   shortcut: false,
-  keys: "Ctrl+Shift+S",
+  keys: "Ctrl+Alt+S",
+  camera_shortcut: false,
+  camera_keys: "Ctrl+Alt+C",
   auto_open: false,
 };
 export type Options = typeof defaults;
+const shortcuts = [
+  ["shortcut", "keys"],
+  ["camera_shortcut", "camera_keys"],
+] as const;
+type KeyField = (typeof shortcuts)[number][1];
 
 function Toggle({
   checked,
@@ -40,10 +47,12 @@ function Toggle({
 }
 
 export function Settings({
+  ref,
   current,
   close,
   saved,
 }: {
+  ref: React.Ref<(keys: string) => boolean>;
   current: Options;
   close: () => void;
   saved: (o: Options) => void;
@@ -51,16 +60,23 @@ export function Settings({
   const [s, set] = useState(current);
   const [error, fail] = useState("");
   const [saving, lock] = useState(false);
-  const [recording, record] = useState(false);
+  const [recording, record] = useState<KeyField | null>(null);
   const patch = (p: Partial<Options>) => {
     fail("");
     set({ ...s, ...p });
   };
-  function capture(e: React.KeyboardEvent) {
+  // Windows intercepts combinations already registered by ScanLink before keydown.
+  useImperativeHandle(ref, () => (keys) => {
+    if (!recording) return false;
+    patch({ [recording]: keys });
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    return true;
+  });
+  function capture(e: React.KeyboardEvent<HTMLButtonElement>, field: KeyField) {
     if (e.key === "Tab") return;
     e.preventDefault();
     if (e.key === "Escape") {
-      e.currentTarget instanceof HTMLElement && e.currentTarget.blur();
+      e.currentTarget.blur();
       return;
     }
     if (["Control", "Alt", "Shift"].includes(e.key)) return;
@@ -69,15 +85,19 @@ export function Settings({
       return;
     }
     patch({
-      keys: [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.code.slice(-1)]
+      [field]: [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.code.slice(-1)]
         .filter(Boolean)
         .join("+"),
     });
-    (e.currentTarget as HTMLElement).blur();
+    e.currentTarget.blur();
   }
   async function commit() {
     if (!s.enabled.some(Boolean)) {
       fail("请至少保留一种扫码方式");
+      return;
+    }
+    if (shortcuts.every(([toggle], i) => s.enabled[i] && s[toggle]) && s.keys === s.camera_keys) {
+      fail("截图扫码和相机扫码不能使用同一快捷键");
       return;
     }
     lock(true);
@@ -132,32 +152,30 @@ export function Settings({
           )}
         </div>
         <div className="panel">
-          <div className="row">
-            <div>
-              <b>全局截图扫码快捷键</b>
-              <small>{s.enabled[0] ? "运行时有效，最小化后也能使用" : "请先启用截图扫码"}</small>
-            </div>
-            <Toggle
-              label="全局截图扫码快捷键"
-              disabled={!s.enabled[0]}
-              checked={s.shortcut}
-              change={(shortcut) => patch({ shortcut })}
-            />
-          </div>
-          {s.enabled[0] && s.shortcut && (
-            <div className="record">
+          <b>全局快捷键</b>
+          <small>最小化后仍有效。开启后点击按键框，按 Ctrl 或 Alt 加字母或数字。</small>
+          {shortcuts.map(([toggle, field], i) => (
+            <div className="record" key={field}>
+              <span>{methods[i]}</span>
               <button
                 className="key"
-                onFocus={() => record(true)}
-                onBlur={() => record(false)}
-                onKeyDown={capture}
+                aria-label={methods[i] + "快捷键 " + s[field]}
+                disabled={!s.enabled[i] || !s[toggle]}
+                onFocus={() => record(field)}
+                onBlur={() => record(null)}
+                onKeyDown={(e) => capture(e, field)}
               >
                 <Icon name="keyboard" size={18} />
-                {recording ? "请按组合键…" : s.keys}
+                {recording === field ? "请按组合键…" : s[field]}
               </button>
-              <small>点击录入，使用 Ctrl 或 Alt 加字母或数字</small>
+              <Toggle
+                label={"全局" + methods[i] + "快捷键"}
+                disabled={!s.enabled[i]}
+                checked={s[toggle]}
+                change={(on) => patch({ [toggle]: on })}
+              />
             </div>
-          )}
+          ))}
         </div>
         <div className="panel">
           <div className="row">

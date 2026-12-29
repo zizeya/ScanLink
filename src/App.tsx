@@ -113,6 +113,7 @@ export default function App() {
   const [options, setOptions] = useState(defaults);
   const current = useRef(options);
   const [settings, showSettings] = useState(false);
+  const recordShortcut = useRef<((keys: string) => boolean) | null>(null);
   const [camera, showCamera] = useState(false);
   const [busy, loading] = useState(false);
   const [ready, setReady] = useState(false);
@@ -195,10 +196,15 @@ export default function App() {
       try {
         while (!disposed) {
           pending = false;
-          const mode = await invoke<Mode | null>("next_action");
-          if (!mode) {
+          const action = await invoke<[Mode, boolean] | null>("next_action");
+          if (!action) {
             if (pending) continue;
             break;
+          }
+          const [mode, hotkey] = action;
+          if (hotkey && recordShortcut.current) {
+            const { keys, camera_keys } = current.current;
+            if (recordShortcut.current(mode === "camera" ? camera_keys : keys)) continue;
           }
           while (working.current) await new Promise((r) => setTimeout(r, 80));
           await scan(mode);
@@ -257,6 +263,7 @@ export default function App() {
       />
       {settings ? (
         <Settings
+          ref={recordShortcut}
           current={options}
           saved={(o) => {
             update(o);
@@ -318,8 +325,17 @@ export default function App() {
                         <span className={"tile c" + i}>
                           <Icon name={symbols[i]} size={22} />
                         </span>
-                        <b>{methods[i]}</b>
-                        <Icon name="arrow" size={16} />
+                        {i === 1 && options.camera_shortcut ? (
+                          <span>
+                            <b>{methods[i]}</b>
+                            <kbd>{options.camera_keys}</kbd>
+                          </span>
+                        ) : (
+                          <>
+                            <b>{methods[i]}</b>
+                            <Icon name="arrow" size={16} />
+                          </>
+                        )}
                       </button>
                     ),
                 )}

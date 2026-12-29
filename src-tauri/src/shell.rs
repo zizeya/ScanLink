@@ -1,4 +1,4 @@
-use crate::{dispatch, Action};
+use crate::{dispatch, settings::Key, Action, Request};
 use std::{
     mem::size_of,
     path::PathBuf,
@@ -16,8 +16,7 @@ use windows_sys::{
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 const TAG: usize = 0x51525332;
 const MARKER: *const u16 = w!("XX.ScanLink.0.2.Main");
-const FIRST: i32 = 0x5141;
-const SECOND: i32 = 0x5142;
+const HOTKEY_BASE: usize = 0x5000;
 
 unsafe extern "system" fn find(hwnd: HWND, output: isize) -> i32 {
     if GetPropW(hwnd, MARKER) as usize == TAG {
@@ -65,12 +64,14 @@ unsafe extern "system" fn messages(
     _data: usize,
 ) -> isize {
     let req = match msg {
-        WM_HOTKEY if wp == FIRST as usize || wp == SECOND as usize => Some(Action::Screen),
+        WM_HOTKEY if wp & !0xfff == HOTKEY_BASE => Some(Request::Hotkey(wp)),
         WM_COPYDATA if lp != 0 => {
             let p = &*(lp as *const COPYDATASTRUCT);
             if p.dwData == TAG && !p.lpData.is_null() && (1..=65536).contains(&p.cbData) {
                 let data = std::slice::from_raw_parts(p.lpData as *const u8, p.cbData as usize);
-                serde_json::from_slice::<Action>(data).ok()
+                serde_json::from_slice::<Action>(data)
+                    .ok()
+                    .map(Request::Scan)
             } else {
                 None
             }
@@ -100,35 +101,57 @@ pub fn attach(hwnd: HWND, app: tauri::AppHandle) -> Result<(), String> {
     }
     Ok(())
 }
-#[derive(Default)]
-pub struct Hotkey {
-    current: Option<(u32, u32)>,
-    id: i32,
+// Keep the same Windows ID when a combination moves between scan methods.
+fn hotkey_id((mods, vk): Key) -> i32 {
+    (HOTKEY_BASE as u32 | ((mods & !MOD_NOREPEAT) << 8) | vk) as i32
 }
-impl Hotkey {
-    // Called on the window owner thread. Keep the previous binding if the new one is occupied.
-    pub fn bind(&mut self, hwnd: HWND, key: Option<(u32, u32)>) -> Result<(), String> {
-        if self.current == key {
-            return Ok(());
-        }
-        let next = if self.id == FIRST { SECOND } else { FIRST };
-        unsafe {
-            if let Some((mods, vk)) = key {
-                if RegisterHotKey(hwnd, next, mods, vk) == 0 {
-                    return Err("这个组合键已被占用或被系统保留，请换一个".into());
-                }
-            }
-            if self.current.is_some() && UnregisterHotKey(hwnd, self.id) == 0 {
-                if key.is_some() {
-                    UnregisterHotKey(hwnd, next);
-                }
-                return Err("未能解除旧快捷键，请重启应用".into());
-            }
-        }
-        self.id = next;
-        self.current = key;
-        Ok(())
+pub fn hotkey_action(keys: [Option<Key>; 2], id: usize) -> Option<Action> {
+    [Action::Screen, Action::Camera]
+        .into_iter()
+        .zip(keys)
+        .find(|(_, key)| key.is_some_and(|k| hotkey_id(k) as usize == id))
+        .map(|(action, _)| action)
+}
+pub fn register(hwnd: HWND, key: Key) -> Result<(), String> {
+    if unsafe { RegisterHotKey(hwnd, hotkey_id(key), key.0, key.1) } == 0 {
+        return Err("组合键已被占用或被系统保留，请换一个".into());
     }
+    Ok(())
+}
+// On the window thread, reserve all new combinations before releasing any old ones.
+pub fn bind(hwnd: HWND, old: [Option<Key>; 2], new: [Option<Key>; 2]) -> Result<(), String> {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let unregister = |key| unsafe { UnregisterHotKey(hwnd, hotkey_id(key)) != 0 };
+    for (i, key) in new.into_iter().enumerate() {
+        let Some(k) = key else { continue };
+        if old.contains(&key) {
+            continue;
+        }
+        if let Err(e) = register(hwnd, k) {
+            for key in added {
+                unregister(key);
+            }
+            return Err(format!("{}扫码快捷键：{e}", ["截图", "相机"][i]));
+        }
+        added.push(k);
+    }
+    for k in old.into_iter().flatten() {
+        if new.contains(&Some(k)) {
+            continue;
+        }
+        if !unregister(k) {
+            for key in added {
+                unregister(key);
+            }
+            for key in removed {
+                register(hwnd, key)?;
+            }
+            return Err("未能解除旧快捷键，请重启应用".into());
+        }
+        removed.push(k);
+    }
+    Ok(())
 }
 pub fn pick(hwnd: HWND) -> Result<Option<PathBuf>, String> {
     let mut path = vec![0u16; 32768];
@@ -179,4 +202,41 @@ pub fn browse(target: &str) -> Result<(), String> {
         return Err("无法打开默认浏览器".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn route_hotkeys_by_current_binding() {
+        let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        let s = (mods, b'S' as u32);
+        let c = (mods, b'C' as u32);
+        let keys = [Some(s), Some(c)];
+        let route = |keys, key| hotkey_action(keys, hotkey_id(key) as usize);
+        assert!(matches!(route(keys, s), Some(Action::Screen)));
+        assert!(matches!(route(keys, c), Some(Action::Camera)));
+        assert!(matches!(route([Some(c), Some(s)], s), Some(Action::Camera)));
+        assert!(route([None, Some(c)], s).is_none());
+        assert!(route(keys, (MOD_CONTROL | MOD_NOREPEAT, c.1)).is_none());
+    }
+
+    #[test]
+    #[ignore = "temporarily registers Ctrl+Alt+Shift+F13 through F16 on Windows"]
+    fn register_swap_and_rollback() {
+        let hwnd = null_mut();
+        let key = |vk: u16| Some((MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, vk as u32));
+        let empty = [None; 2];
+        let original = [key(VK_F13), key(VK_F14)];
+        let swapped = [original[1], original[0]];
+        let next = [key(VK_F15), key(VK_F16)];
+        let occupied = [None, next[1]];
+        bind(hwnd, empty, original).unwrap();
+        bind(hwnd, original, swapped).unwrap();
+        bind(hwnd, empty, occupied).unwrap();
+        assert!(bind(hwnd, swapped, next).is_err());
+        bind(hwnd, occupied, empty).unwrap();
+        bind(hwnd, swapped, next).unwrap();
+        bind(hwnd, next, empty).unwrap();
+    }
 }
