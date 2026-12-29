@@ -1,0 +1,23 @@
+[package]
+name = "ScanLink"
+version = "0.2.1"
+edition = "2021"
+
+[lib]
+name = "scanlink_lib"
+
+[build-dependencies]
+tauri-build = "2.6.3"
+
+[dependencies]
+tauri = "2.11.5"
+url = "2"
+rqrr = { version = "0.6", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.55"
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Controls_Dialogs", "Win32_System_DataExchange", "Win32_Security"
+] }

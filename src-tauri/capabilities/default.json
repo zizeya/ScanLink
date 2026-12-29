@@ -1,0 +1,10 @@
+{
+  "identifier": "main",
+  "description": "扫码主窗口使用 Tauri 核心功能",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}
