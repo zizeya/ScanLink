@@ -5,7 +5,7 @@ import { Html5Qrcode } from "html5-qrcode";
 import { Icon, type Glyph } from "./icons";
 import { Settings, defaults, methods, type Options } from "./settings";
 
-type Mode = "screen" | "camera" | "pick" | "file";
+type Mode = "screen" | "background" | "camera" | "pick" | "file";
 type ResultItem = { text: string; method: number; time: string };
 const symbols: Glyph[] = ["monitor", "camera", "image"];
 
@@ -132,28 +132,52 @@ export default function App() {
   function open(url: string) {
     invoke("open_link", { url }).catch((e) => message("打开失败 · " + String(e)));
   }
-  function finish(text: string, method: number) {
-    showCamera(false);
+  async function report(outcome: { Ok: string } | { Err: string }) {
+    if (!isTauri()) {
+      if ("Err" in outcome) return message(outcome.Err);
+      try {
+        await navigator.clipboard.writeText(outcome.Ok);
+        message("已复制到剪贴板");
+      } catch {
+        message("自动复制失败，请手动复制");
+      }
+      return;
+    }
+    try {
+      message(await invoke<string>("report_scan", { outcome }));
+    } catch (e) {
+      message("Err" in outcome ? outcome.Err : "无法处理扫码结果 · " + String(e));
+    }
+  }
+  async function finish(text: string, method: number, background = false) {
+    if (!background) showCamera(false);
     message("");
     const item = { text, method, time: new Date().toTimeString().slice(0, 5) };
     display(item);
     remember((list) => [item, ...list.filter((v) => v.text !== text)].slice(0, 10));
-    const link = webLink(text);
-    if (link && current.current.auto_open) open(link);
+    await report({ Ok: text });
+    if (!background && current.current.auto_open) {
+      const link = webLink(text);
+      if (link) open(link);
+    }
   }
   async function scan(mode: Mode, file?: File) {
     if (working.current) return;
-    const i = mode === "screen" ? 0 : mode === "camera" ? 1 : 2;
+    const background = mode === "background";
+    const i = mode === "screen" || background ? 0 : mode === "camera" ? 1 : 2;
     if (!current.current.enabled[i]) return;
-    showSettings(false);
-    message("");
-    showCamera(mode === "camera");
-    if (mode === "camera") return;
-    loading(true);
+    if (!background) {
+      showSettings(false);
+      message("");
+      showCamera(mode === "camera");
+      if (mode === "camera") return;
+      loading(true);
+    }
     working.current = true;
     try {
-      if (mode === "screen") {
-        finish(await invoke<string>("scan_screen"), 0);
+      if (mode === "screen" || background) {
+        const text = await invoke<string>("scan_screen", { background });
+        await finish(text, 0, background);
         return;
       }
       if (!file) {
@@ -164,20 +188,20 @@ export default function App() {
       if (file.size > 32 * 1024 * 1024) throw Error("图片超过 32 MB，请先缩小图片");
       fileReader.current ??= new Html5Qrcode("file-reader");
       const text = await fileReader.current.scanFile(file, false);
-      finish(text, 2);
+      await finish(text, 2);
     } catch (e) {
       display(null);
       const err = String(e);
-      message(
-        mode === "screen"
+      const error =
+        mode === "screen" || background
           ? err
           : /notfound|no qr|no multi|formatsexception|error event|\[object Event\]/i.test(err)
             ? "图片中未发现二维码，请换一张图片再试"
-            : "识别失败 · " + err,
-      );
+            : "识别失败 · " + err;
+      await report({ Err: error });
     } finally {
       working.current = false;
-      loading(false);
+      if (!background) loading(false);
     }
   }
   useEffect(() => {
@@ -293,10 +317,13 @@ export default function App() {
           </header>
           {camera ? (
             <Camera
-              done={(s) => finish(s, 1)}
+              done={(s) => void finish(s, 1)}
               close={(e) => {
                 showCamera(false);
-                message(e || "");
+                if (e) {
+                  display(null);
+                  void report({ Err: e });
+                } else message("");
               }}
             />
           ) : (

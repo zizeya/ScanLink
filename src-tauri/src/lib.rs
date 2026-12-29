@@ -1,3 +1,4 @@
+mod desktop;
 mod screen;
 mod settings;
 mod shell;
@@ -10,6 +11,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 #[derive(Serialize, Deserialize, Debug)]
 enum Action {
     Show,
+    Startup,
     Screen,
     Camera,
     Image(Option<PathBuf>),
@@ -20,7 +22,7 @@ impl Action {
             Self::Screen => Some(0),
             Self::Camera => Some(1),
             Self::Image(_) => Some(2),
-            Self::Show => None,
+            Self::Show | Self::Startup => None,
         }
     }
 }
@@ -57,17 +59,30 @@ fn dispatch(app: &AppHandle, request: Request) {
             (action, true)
         }
     };
-    if action.index().is_none_or(|i| !state.options.enabled[i]) {
-        drop(state);
-        present(&win);
+    if matches!(action, Action::Startup) {
         return;
     }
-    let focus = !matches!(action, Action::Screen);
-    if state.actions.len() < 6 {
-        state.actions.push_back((action, hotkey));
+    let background = matches!(action, Action::Screen);
+    if action.index().is_none_or(|i| !state.options.enabled[i]) || state.actions.len() >= 6 {
+        let full = state.actions.len() >= 6;
+        drop(state);
+        if background {
+            if let Ok(hwnd) = win.hwnd() {
+                let error = if full {
+                    "扫码队列已满，请稍后重试"
+                } else {
+                    "截图扫码已停用"
+                };
+                desktop::report(hwnd.0, Err(error.into()));
+            }
+        } else {
+            present(&win);
+        }
+        return;
     }
+    state.actions.push_back((action, hotkey));
     drop(state);
-    if focus {
+    if !background {
         present(&win);
     }
     let _ = app.emit("scan-request", ());
@@ -80,14 +95,14 @@ fn next_action(state: State<Store>) -> Result<Option<(String, bool)>, String> {
             continue;
         }
         let mode = match a {
-            Action::Screen => "screen",
+            Action::Screen => "background",
             Action::Camera => "camera",
             Action::Image(Some(path)) => {
                 data.image = Some(path);
                 "file"
             }
             Action::Image(None) => "pick",
-            Action::Show => continue,
+            Action::Show | Action::Startup => continue,
         };
         return Ok(Some((mode.into(), hotkey)));
     }
@@ -119,15 +134,29 @@ fn save_settings(
     Ok(())
 }
 #[tauri::command]
-async fn scan_screen(window: WebviewWindow) -> Result<String, String> {
-    window.hide().map_err(|e| e.to_string())?;
+async fn scan_screen(window: WebviewWindow, background: bool) -> Result<String, String> {
+    if !background {
+        window.hide().map_err(|e| e.to_string())?;
+    }
     let result = tauri::async_runtime::spawn_blocking(|| {
         std::thread::sleep(std::time::Duration::from_millis(230));
         screen::capture()
     })
     .await;
-    present(&window);
+    if !background {
+        present(&window);
+    }
     result.map_err(|_| "截图识别异常，请重试".to_string())?
+}
+#[tauri::command]
+async fn report_scan(
+    window: WebviewWindow,
+    outcome: Result<String, String>,
+) -> Result<String, String> {
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
+    tauri::async_runtime::spawn_blocking(move || desktop::report(hwnd as _, outcome))
+        .await
+        .map_err(|_| "无法处理扫码结果".to_string())
 }
 #[tauri::command]
 fn open_link(url: String) -> Result<(), String> {
@@ -213,6 +242,7 @@ pub fn run() {
         return;
     }
     let action = match op {
+        settings::STARTUP_FLAG => Action::Startup,
         "--screen" => Action::Screen,
         "--camera" => Action::Camera,
         "--image" => Action::Image(args.next().map(PathBuf::from)),
@@ -225,6 +255,11 @@ pub fn run() {
         .setup(move |app| {
             let window = app.get_webview_window("main").ok_or("主窗口初始化失败")?;
             let hwnd = window.hwnd()?.0;
+            window.with_webview(|view| {
+                if let Err(e) = shell::configure_webview(view) {
+                    eprintln!("无法禁用 WebView2 浏览器功能：{e}");
+                }
+            })?;
             let mut data = Data::default();
             match settings::read() {
                 Ok(options) => data.options = options,
@@ -261,6 +296,7 @@ pub fn run() {
             save_settings,
             next_action,
             scan_screen,
+            report_scan,
             shell_image,
             open_link
         ])

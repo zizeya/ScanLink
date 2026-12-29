@@ -1,4 +1,4 @@
-use crate::{dispatch, settings::Key, Action, Request};
+use crate::{desktop, dispatch, settings::Key, Action, Request};
 use std::{
     mem::size_of,
     path::PathBuf,
@@ -64,6 +64,17 @@ unsafe extern "system" fn messages(
     _data: usize,
 ) -> isize {
     let req = match msg {
+        // The native caption is outside the WebView's context-menu settings.
+        WM_CONTEXTMENU | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK => return 0,
+        desktop::TRAY_EVENT => match lp as u32 {
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => Some(Request::Scan(Action::Show)),
+            WM_RBUTTONUP if desktop::tray_menu(hwnd) => Some(Request::Scan(Action::Show)),
+            _ => return 0,
+        },
+        m if m != 0 && m == *desktop::TASKBAR_CREATED => {
+            desktop::add_tray(hwnd);
+            None
+        }
         WM_HOTKEY if wp & !0xfff == HOTKEY_BASE => Some(Request::Hotkey(wp)),
         WM_COPYDATA if lp != 0 => {
             let p = &*(lp as *const COPYDATASTRUCT);
@@ -77,6 +88,7 @@ unsafe extern "system" fn messages(
             }
         }
         WM_NCDESTROY => {
+            desktop::remove_tray(hwnd);
             RemovePropW(hwnd, MARKER);
             RemoveWindowSubclass(hwnd, Some(messages), id);
             None
@@ -99,7 +111,21 @@ pub fn attach(hwnd: HWND, app: tauri::AppHandle) -> Result<(), String> {
             return Err("无法连接 Windows 消息队列".into());
         }
     }
+    desktop::add_tray(hwnd);
     Ok(())
+}
+
+pub fn configure_webview(view: tauri::webview::PlatformWebview) -> windows_core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+    use windows_core::Interface;
+    unsafe {
+        let settings = view.controller().CoreWebView2()?.Settings()?;
+        settings.SetAreDefaultContextMenusEnabled(false)?;
+        settings.SetAreDevToolsEnabled(false)?;
+        settings
+            .cast::<ICoreWebView2Settings3>()?
+            .SetAreBrowserAcceleratorKeysEnabled(false)
+    }
 }
 // Keep the same Windows ID when a combination moves between scan methods.
 fn hotkey_id((mods, vk): Key) -> i32 {

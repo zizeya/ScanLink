@@ -328,6 +328,11 @@ kbd {
 .prefs small {
   margin-top: 3px;
 }
+.prefs .startup {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
 .switch {
   background: #acb9cc;
   padding: 3px;

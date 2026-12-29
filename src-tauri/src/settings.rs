@@ -4,6 +4,9 @@ use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, Shell::*};
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
 const ROOT: &str = r"Software\XX\ScanLink";
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_NAME: &str = "XX.ScanLink";
+pub const STARTUP_FLAG: &str = "--startup";
 const BG: &str = r"Software\Classes\Directory\Background\shell";
 const IMAGE: &str = r"Software\Classes\SystemFileAssociations\image\shell";
 
@@ -18,6 +21,7 @@ pub struct Settings {
     pub camera_shortcut: bool,
     pub camera_keys: String,
     pub auto_open: bool,
+    pub auto_start: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -30,6 +34,7 @@ impl Default for Settings {
             camera_shortcut: false,
             camera_keys: "Ctrl+Alt+C".into(),
             auto_open: false,
+            auto_start: false,
         }
     }
 }
@@ -165,9 +170,38 @@ fn write(s: &Settings, exe: &str) -> io::Result<()> {
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) }
     Ok(())
 }
+fn startup_command(exe: &str) -> String {
+    format!("\"{exe}\" {STARTUP_FLAG}")
+}
+
+fn set_startup(enabled: bool, exe: &str) -> io::Result<()> {
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    if enabled {
+        user.create_subkey(RUN)?
+            .0
+            .set_value(STARTUP_NAME, &startup_command(exe))
+    } else {
+        match user
+            .open_subkey_with_flags(RUN, winreg::enums::KEY_SET_VALUE)
+            .and_then(|key| key.delete_value(STARTUP_NAME))
+        {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
 pub fn save(prev: &Settings, next: &Settings, exe: &Path) -> Result<(), String> {
     let path = exe.to_str().ok_or("无法解析程序路径")?;
-    if let Err(e) = write(next, path) {
+    // Update Run last so a failed settings/menu write can't change login behavior.
+    let result = write(next, path).and_then(|()| {
+        if prev.auto_start != next.auto_start {
+            set_startup(next.auto_start, path)
+                .map_err(|e| io::Error::new(e.kind(), format!("设置开机自启动失败：{e}")))?;
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
         return match write(prev, path) {
             Ok(()) => Err(format!("未能保存，已撤回变更：{e}")),
             Err(other) => Err(format!("写入失败：{e}。请检查右键菜单：{other}")),
@@ -178,6 +212,24 @@ pub fn save(prev: &Settings, next: &Settings, exe: &Path) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_is_opt_in_and_quotes_the_executable() {
+        assert!(!decode(r#"{"shortcut":true}"#).unwrap().auto_start);
+        let s = Settings {
+            auto_start: true,
+            ..Default::default()
+        };
+        assert!(
+            decode(&serde_json::to_string(&s).unwrap())
+                .unwrap()
+                .auto_start
+        );
+        assert_eq!(
+            startup_command(r"C:\扫码 工具\ScanLink.exe"),
+            r#""C:\扫码 工具\ScanLink.exe" --startup"#
+        );
+    }
+
     #[test]
     fn only_the_image_file_verb_requires_a_selection() {
         let plan = verbs(&Settings::default(), "app.exe");

@@ -36,8 +36,10 @@ pub fn capture() -> Result<String, String> {
                     && GdiFlush() != 0
                 {
                     let raw = std::slice::from_raw_parts(bits.cast::<u8>(), (w * h * 4) as usize);
+                    let (pixels, _) = raw.as_chunks::<4>();
                     frame = Some(
-                        raw.chunks_exact(4)
+                        pixels
+                            .iter()
                             .map(|p| {
                                 ((p[2] as u32 * 77 + p[1] as u32 * 150 + p[0] as u32 * 29) >> 8)
                                     as u8

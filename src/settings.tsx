@@ -12,6 +12,7 @@ export const defaults = {
   camera_shortcut: false,
   camera_keys: "Ctrl+Alt+C",
   auto_open: false,
+  auto_start: false,
 };
 export type Options = typeof defaults;
 const shortcuts = [
@@ -153,7 +154,7 @@ export function Settings({
         </div>
         <div className="panel">
           <b>全局快捷键</b>
-          <small>最小化后仍有效。开启后点击按键框，按 Ctrl 或 Alt 加字母或数字。</small>
+          <small>截图快捷键在后台识别并复制。点击按键框，按 Ctrl 或 Alt 加字母或数字。</small>
           {shortcuts.map(([toggle, field], i) => (
             <div className="record" key={field}>
               <span>{methods[i]}</span>
@@ -181,12 +182,23 @@ export function Settings({
           <div className="row">
             <div>
               <b>自动打开链接</b>
-              <small>仅建议在扫描可信二维码时启用</small>
+              <small>仅建议扫描可信二维码时启用。后台截图不会打开链接。</small>
             </div>
             <Toggle
               label="自动打开链接"
               checked={s.auto_open}
               change={(auto_open) => patch({ auto_open })}
+            />
+          </div>
+          <div className="row startup">
+            <div>
+              <b>开机自启动</b>
+              <small>登录 Windows 后在系统托盘运行，不弹出主窗口</small>
+            </div>
+            <Toggle
+              label="开机自启动"
+              checked={s.auto_start}
+              change={(auto_start) => patch({ auto_start })}
             />
           </div>
         </div>
