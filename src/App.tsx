@@ -37,22 +37,49 @@ function webLink(raw: string) {
   }
 }
 
+// A new panel can mount while the previous camera is still starting or stopping.
+let cameraQueue = Promise.resolve();
+
 function Camera({ done, close }: { done: (s: string) => void; close: (error?: string) => void }) {
-  const [devices, setDevices] = useState<{ deviceId: string; label: string }[]>([]);
+  const panel = useRef<HTMLDivElement>(null);
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [activeId, setActiveId] = useState("");
   const [id, select] = useState("");
-  const queue = useRef(Promise.resolve());
+  const [playing, setPlaying] = useState(false);
   useEffect(() => {
     let cancelled = false,
       found = false;
+    let stop: (() => Promise<void>) | undefined;
     const run = async () => {
-      const cameras = await Html5Qrcode.getCameras();
-      if (cancelled) return;
-      if (!cameras.length) throw Error("未检测到摄像头");
-      setDevices(cameras.map((c) => ({ deviceId: c.id, label: c.label })));
-      const reader = new Html5Qrcode("reader");
+      const host = panel.current;
+      if (cancelled || !host) return;
+      const reader = new Html5Qrcode(host.id);
+      const loadDevices = async () => {
+        // getCameras() would briefly open another stream just to get the device list.
+        const list = await navigator.mediaDevices.enumerateDevices();
+        if (cancelled) return;
+        const cameras = list.filter((d) => d.kind === "videoinput" && d.deviceId);
+        if (cameras.length < 2) return;
+        setDevices(cameras);
+        setActiveId(reader.getRunningTrackSettings().deviceId || "");
+      };
+      const onPlaying = (event: Event) => {
+        if (cancelled) {
+          // Don't start the decoder on a panel that closed while awaiting permission.
+          event.stopPropagation();
+          return;
+        }
+        setPlaying(true);
+        if (!id) void loadDevices().catch(() => {});
+      };
+      host.addEventListener("playing", onPlaying, { capture: true, once: true });
+
+      // Explicit videoConstraints allow an empty constraint set for the system default.
+      const videoConstraints = id ? { deviceId: { exact: id } } : {};
       await reader.start(
-        id || cameras[0].id,
+        videoConstraints,
         {
+          videoConstraints,
           fps: 15,
           qrbox: (w, h) => {
             const side = Math.min(260, Math.floor(Math.min(w, h) * 0.8));
@@ -67,36 +94,43 @@ function Camera({ done, close }: { done: (s: string) => void; close: (error?: st
         },
         () => {},
       );
-      if (cancelled) await reader.stop().catch(() => {});
-      else
-        stop = async () => {
-          await reader.stop().catch(() => {});
-        };
+      stop = async () => {
+        const stream = host.querySelector("video")?.srcObject;
+        if (!host.isConnected && !reader.isScanning && stream instanceof MediaStream) {
+          // Release immediately without removing a detached video mid-play() in html5-qrcode.
+          for (const track of stream.getTracks()) track.stop();
+          return;
+        }
+        await reader.stop();
+      };
     };
-    let stop = async () => {};
-    queue.current = queue.current.then(run).catch((e) => {
+    cameraQueue = cameraQueue.then(run).catch((e) => {
       if (!cancelled) close("相机不可用，请检查权限或设备占用。" + String(e));
     });
     return () => {
       cancelled = true;
-      queue.current = queue.current.then(() => stop());
+      cameraQueue = cameraQueue.then(() => stop?.()).catch(() => {});
     };
   }, [id]);
   return (
     <div className="camera panel">
       <div className="row">
-        <b>将二维码对准扫描框</b>
+        <b role="status">{playing ? "将二维码对准扫描框" : "正在启动相机…"}</b>
         <button onClick={() => close()}>
           <Icon name="close" size={16} />
           关闭相机
         </button>
       </div>
-      <div id="reader" />
+      <div id="reader" ref={panel} />
       {devices.length > 1 && (
         <select
           aria-label="切换摄像头"
-          value={id || devices[0].deviceId}
-          onChange={(e) => select(e.target.value)}
+          disabled={!playing}
+          value={id || activeId || devices[0].deviceId}
+          onChange={(e) => {
+            setPlaying(false);
+            select(e.target.value);
+          }}
         >
           {devices.map((c, i) => (
             <option key={c.deviceId} value={c.deviceId}>
